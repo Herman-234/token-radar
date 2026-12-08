@@ -75,7 +75,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label, named by the dashboard and the README. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3 (calibrated)';
 
 /** How many live-token protocols the dashboard's Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -147,6 +147,8 @@ export interface BoardRow {
     age_days: number | null;
   };
   farm_steps: string[];
+  /** Bootstrap rank stability: how many of 50 TVL ±10% re-ranks keep this row in the top 10. */
+  stability_top10: number;
 }
 
 /** A board row in the dashboard's compact form; the page derives the farm plan itself. */
@@ -167,6 +169,8 @@ export interface RadarRow {
   maturity_multiplier: number;
   chain_multiplier: number;
   category_multiplier: number;
+  /** Bootstrap rank stability: how many of 50 TVL ±10% re-ranks keep this row in the top 10. */
+  stability_top10: number;
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's value, not a model. */
@@ -178,6 +182,34 @@ export interface LiveRow {
   tvl_usd: number;
   mcap_usd: number | null;
   change_7d: number | null;
+}
+
+/** One fitted category tilt: the category, how many live tokens fit it, their median multiple, and the tilt the model uses. */
+export interface CategoryTilt {
+  category: string;
+  n: number;
+  median_multiple: number;
+  tilt: number;
+}
+
+/** The calibration the model fits to the snapshot's own live-token set. */
+export interface Calibration {
+  /** Live token-native protocols with a real market cap that fit the model. */
+  n_live: number;
+  /** Median realized multiple (mcap / TVL) over that set: the model's base multiple. */
+  median_multiple: number;
+  /** The base multiple the model uses (equals median_multiple). */
+  base_multiple: number;
+  /** Spearman rank correlation, implied value vs real market cap, before calibration (radar-2). */
+  spearman_before: number;
+  /** Spearman rank correlation, implied value vs real market cap, after calibration (radar-3). */
+  spearman_after: number;
+  /** Median |implied / mcap - 1| before calibration. */
+  median_abs_error_before: number;
+  /** Median |implied / mcap - 1| after calibration. */
+  median_abs_error_after: number;
+  /** One fitted tilt per category that has live tokens, sorted by category. */
+  tilts: CategoryTilt[];
 }
 
 /** Everything the dashboard needs: the board, the live set, and the model that scored it. */
@@ -194,6 +226,10 @@ export interface RadarData {
   live_size: number;
   rows: RadarRow[];
   live: LiveRow[];
+  /** The calibration fit to the snapshot's live-token set. */
+  calibration: Calibration;
+  /** How many bootstrap re-ranks the stability counts come from. */
+  stability_iterations: number;
 }
 
 /** Why the snapshot is not one this model can score. */
@@ -220,8 +256,16 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
   return Math.max(0, Math.floor((a - b) / DAY_MS));
 }
 
-/** The category tilt: 1.10 for token-native categories, 1.00 for everything else. */
-export function categoryMultiplier(p: SnapshotProtocol): number {
+/**
+ * The category tilt: the fitted tilt for the protocol's category when a calibration
+ * supplies one, 1.00 for a category with no live tokens to fit, and the radar-2 rule
+ * (1.10 for token-native categories, 1.00 otherwise) when no calibration is given.
+ */
+export function categoryMultiplier(p: SnapshotProtocol, tilts?: Map<string, number>): number {
+  if (tilts !== undefined) {
+    const t = tilts.get(p.category ?? '');
+    return t === undefined ? 1 : t;
+  }
   return p.category !== null && HIGH_CATEGORIES.has(p.category) ? MODEL.category_high : 1;
 }
 
@@ -235,6 +279,7 @@ export function impliedValue(
   protocol: SnapshotProtocol,
   asOf: string,
   model: ModelConstants,
+  tilts?: Map<string, number>,
 ): { implied: number; growthPct: number; growthMult: number; maturityMult: number; chainMult: number; categoryMult: number; age: number | null } {
   const age = ageDays(asOf, protocol.listed_at);
   const rawGrowth = finite(protocol.change_7d, 0);
@@ -243,10 +288,136 @@ export function impliedValue(
   const ageForModel = age ?? model.unknown_age_days;
   const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
   const chainMult = chainMultiplier(protocol, model);
-  const categoryMult = categoryMultiplier(protocol);
+  const categoryMult = categoryMultiplier(protocol, tilts);
   const base = protocol.tvl_usd * model.base_multiple;
   const implied = Math.max(1, Math.round(base * growthMult * maturityMult * chainMult * categoryMult));
   return { implied, growthPct, growthMult, maturityMult, chainMult, categoryMult, age };
+}
+
+/** The median of a list of numbers (the middle value, sorted). */
+function median(values: number[]): number {
+  const xs = [...values].sort((a, b) => a - b);
+  return xs[Math.floor(xs.length / 2)]!;
+}
+
+/** Spearman rank correlation between two lists (ties share the average rank). */
+function spearman(xs: number[], ys: number[]): number {
+  const rank = (a: number[]): number[] => {
+    const idx = a.map((v, i) => [v, i] as [number, number]).sort((u, v) => u[0] - v[0]);
+    const r = new Array<number>(a.length);
+    let i = 0;
+    while (i < idx.length) {
+      let j = i;
+      while (j + 1 < idx.length && idx[j + 1]![0] === idx[i]![0]) j++;
+      const avg = (i + j) / 2 + 1;
+      for (let k = i; k <= j; k++) r[idx[k]![1]!] = avg;
+      i = j + 1;
+    }
+    return r;
+  };
+  const rx = rank(xs);
+  const ry = rank(ys);
+  const n = xs.length;
+  const mx = rx.reduce((a, b) => a + b, 0) / n;
+  const my = ry.reduce((a, b) => a + b, 0) / n;
+  let num = 0;
+  let dx = 0;
+  let dy = 0;
+  for (let i = 0; i < n; i++) {
+    num += (rx[i]! - mx) * (ry[i]! - my);
+    dx += (rx[i]! - mx) ** 2;
+    dy += (ry[i]! - my) ** 2;
+  }
+  if (dx === 0 || dy === 0) return 0;
+  return num / Math.sqrt(dx * dy);
+}
+
+/**
+ * Calibrate the model to the snapshot's own live-token set: token-native protocols (the
+ * categories where a token is the norm) that already trade, with a real market cap above
+ * zero and a positive TVL. The base multiple becomes the median realized multiple
+ * (mcap / TVL) over that set, and each category's tilt becomes its own median multiple
+ * over the global median, clamped to [0.90, 1.25] so a thin category cannot run wild.
+ * The fit is measured, not assumed: Spearman rank correlation and median absolute error
+ * of implied value against real market cap, before (radar-2) and after (radar-3).
+ */
+export function calibrate(snapshot: Snapshot): { calibration: Calibration; tilts: Map<string, number> } {
+  const set = snapshot.protocols.filter(
+    (p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.category !== null && HIGH_CATEGORIES.has(p.category),
+  );
+  const global = median(set.map((p) => p.mcap_usd! / p.tvl_usd));
+  const byCat = new Map<string, number[]>();
+  for (const p of set) {
+    const arr = byCat.get(p.category!) ?? [];
+    arr.push(p.mcap_usd! / p.tvl_usd);
+    byCat.set(p.category!, arr);
+  }
+  const tilts: CategoryTilt[] = [...byCat.entries()]
+    .map(([category, mults]) => {
+      const m = median(mults);
+      const tilt = Math.min(1.25, Math.max(0.9, m / global));
+      return { category, n: mults.length, median_multiple: round4(m), tilt: round4(tilt) };
+    })
+    .sort((a, b) => (a.category < b.category ? -1 : a.category > b.category ? 1 : 0));
+  const tiltMap = new Map(tilts.map((t) => [t.category, t.tilt]));
+  const mcaps = set.map((p) => p.mcap_usd!);
+  const before = set.map((p) => impliedValue(p, snapshot.as_of, MODEL).implied);
+  const fittedModel: ModelConstants = { ...MODEL, base_multiple: global };
+  const after = set.map((p) => impliedValue(p, snapshot.as_of, fittedModel, tiltMap).implied);
+  const absErr = (xs: number[]): number => median(xs.map((x, i) => Math.abs(x / mcaps[i]! - 1)));
+  const calibration: Calibration = {
+    n_live: set.length,
+    median_multiple: round4(global),
+    base_multiple: round4(global),
+    spearman_before: round4(spearman(before, mcaps)),
+    spearman_after: round4(spearman(after, mcaps)),
+    median_abs_error_before: round4(absErr(before)),
+    median_abs_error_after: round4(absErr(after)),
+    tilts,
+  };
+  return { calibration, tilts: tiltMap };
+}
+
+/** A small seeded PRNG (mulberry32): the bootstrap is deterministic, same seed, same ranks. */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/**
+ * Rank stability: perturb every board protocol's TVL by ±10% (seeded, deterministic) for
+ * `iterations` rounds, re-rank, and count how often each of the original top 10 stays in the
+ * top 10. A rank that survives most perturbations is a rank the model is sure about.
+ */
+export function bootstrapStability(
+  snapshot: Snapshot,
+  board: BoardRow[],
+  model: ModelConstants,
+  tilts: Map<string, number>,
+  iterations = 50,
+): Map<string, number> {
+  const bySlug = new Map(snapshot.protocols.map((p) => [p.slug, p]));
+  const top = new Set(board.slice(0, 10).map((r) => r.slug));
+  const counts = new Map<string, number>([...top].map((s) => [s, 0]));
+  const rand = mulberry32(0x7e57);
+  const universe = board.map((r) => bySlug.get(r.slug)!).filter((p) => p !== undefined);
+  for (let it = 0; it < iterations; it++) {
+    const scored = universe.map((p) => {
+      const perturbed: SnapshotProtocol = { ...p, tvl_usd: p.tvl_usd * (0.9 + 0.2 * rand()) };
+      return { slug: p.slug, implied: impliedValue(perturbed, snapshot.as_of, model, tilts).implied };
+    });
+    scored.sort((a, b) => b.implied - a.implied || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+    for (const s of scored.slice(0, 10)) {
+      if (top.has(s.slug)) counts.set(s.slug, counts.get(s.slug)! + 1);
+    }
+  }
+  return counts;
 }
 
 /** Whether a protocol records no token at all. */
@@ -367,7 +538,7 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
 }
 
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
-export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
+export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL, tilts?: Map<string, number>): BoardRow[] {
   const index = bySlug(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
   // The watchlist is the floor: every slug, even one the snapshot no longer carries.
@@ -382,7 +553,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
   }
 
   const scored = [...chosen.values()].map((p) => {
-    const v = impliedValue(p, snapshot.as_of, model);
+    const v = impliedValue(p, snapshot.as_of, model, tilts);
     return { p, v };
   });
   scored.sort((a, b) => b.v.implied - a.v.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
@@ -412,6 +583,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       age_days: s.v.age,
     },
     farm_steps: farmSteps(s.p, s.v.age).map(stepText),
+    stability_top10: 0,
   }));
 }
 
@@ -451,19 +623,24 @@ export function radarRow(row: BoardRow): RadarRow {
     maturity_multiplier: row.model.maturity_multiplier,
     chain_multiplier: row.model.chain_multiplier,
     category_multiplier: row.model.category_multiplier,
+    stability_top10: row.stability_top10,
   };
 }
 
 /** Everything the dashboard renders, from the snapshot. */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
-  const board = buildBoard(snapshot, model);
+  const { calibration, tilts } = calibrate(snapshot);
+  const fitted: ModelConstants = { ...model, base_multiple: calibration.base_multiple };
+  const board = buildBoard(snapshot, fitted, tilts);
+  const stability = bootstrapStability(snapshot, board, fitted, tilts, 50);
+  for (const row of board) row.stability_top10 = stability.get(row.slug) ?? 0;
   const live = liveRows(snapshot);
   const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
     floor_usd: snapshot.floor_usd,
-    model,
+    model: fitted,
     model_version: MODEL_VERSION,
     watchlist: snapshot.watchlist,
     watchlist_size: snapshot.watchlist.length,
@@ -472,6 +649,8 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     live_size: live.length,
     rows: board.map(radarRow),
     live,
+    calibration,
+    stability_iterations: 50,
   };
   return { board, radar };
 }

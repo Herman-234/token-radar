@@ -157,6 +157,7 @@
       else if (key === 'growth') { av = a.change_7d === null ? -Infinity : a.change_7d; bv = b.change_7d === null ? -Infinity : b.change_7d; }
       else if (key === 'age') { av = a.age_days === null ? Infinity : a.age_days; bv = b.age_days === null ? Infinity : b.age_days; }
       else if (key === 'chains') { av = a.chain_count; bv = b.chain_count; }
+      else if (key === 'stability') { av = a.stability_top10 || 0; bv = b.stability_top10 || 0; }
       else { av = a.implied_value_usd; bv = b.implied_value_usd; }
       if (av < bv) return -state.dir;
       if (av > bv) return state.dir;
@@ -274,6 +275,7 @@
           el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((r.implied_value_usd / max) * 100)) + '%' })),
           el('span', { class: 'num', text: fmtUsd(r.implied_value_usd) })
         )),
+        el('td', { class: 'num', text: (r.stability_top10 === null || r.stability_top10 === undefined ? 'n/a' : r.stability_top10 + '/' + (DATA.stability_iterations || 50)) }),
         el('td', null, el('span', { class: 'status', text: 'no token' }))
       );
       tbody.appendChild(tr);
@@ -290,6 +292,7 @@
             sortHeader('age', 'Age'),
             sortHeader('chains', 'Chains'),
             sortHeader('implied', 'Implied value'),
+            sortHeader('stability', 'Stability'),
             el('th', { scope: 'col', text: 'Token' })
           )),
           tbody
@@ -323,13 +326,66 @@
 
   function modelPanel() {
     var m = DATA.model;
+    var cal = DATA.calibration;
+    var tiltRows = [];
+    if (cal && cal.tilts) {
+      cal.tilts.forEach(function (t) {
+        tiltRows.push(el('tr', null,
+          el('td', { text: t.category }),
+          el('td', { class: 'num', text: String(t.n) }),
+          el('td', { class: 'num', text: String(t.median_multiple) }),
+          el('td', { class: 'num', text: String(t.tilt) })
+        ));
+      });
+    }
+    var calBlock = cal ? el('div', null,
+      el('h3', { text: 'Calibration: the model is fitted, not guessed' }),
+      el('p', { class: 'sub', text: 'The base multiple is the median realized multiple (market cap / TVL) over ' + cal.n_live + ' live token-native protocols that already trade in this snapshot. Each category tilt is its own median multiple over the global median, clamped to 0.90–1.25 so a thin category cannot run wild. The fit is measured against the same live set: Spearman rank correlation of implied value against real market cap rose from ' + cal.spearman_before + ' (radar-2, uncalibrated) to ' + cal.spearman_after + ' (radar-3, calibrated), and median absolute error fell from ' + cal.median_abs_error_before + ' to ' + cal.median_abs_error_after + '.' }),
+      el('div', { class: 'table-wrap' },
+        el('table', null,
+          el('caption', { class: 'sub', text: 'Fitted category tilts. A tilt of 1.00 is neutral; above 1.00 the category’s live tokens trade richer than the median, below 1.00 they trade cheaper.' }),
+          el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Category' }), el('th', { scope: 'col', text: 'Live tokens' }), el('th', { scope: 'col', text: 'Median multiple' }), el('th', { scope: 'col', text: 'Tilt used' }))),
+          el('tbody', null, tiltRows)
+        )
+      )
+    ) : null;
     return el('section', { class: 'panel model' },
       el('h2', { text: 'How implied value is computed' }),
       el('p', { class: 'sub', text: 'Every row is scored by one function of the snapshot figures. No protocol name is special-cased, and no row is hand-picked.' }),
       el('div', { class: 'formula' },
         'implied = round( tvl_usd x ' + m.base_multiple + ' x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x (' + m.maturity_floor + ' + min(age_days, ' + m.maturity_days + ') / ' + m.maturity_days + ' x ' + m.maturity_range + ') x (1 + ' + m.chain_step + ' x min(chains, ' + m.chain_cap + ')) x category )'
       ),
-      el('p', { class: 'sub', text: 'TVL and seven-day growth come from the snapshot. Age is the time since the protocol was first listed, the best record of how long it has run with no token; an unlisted age uses ' + m.unknown_age_days + ' days. Chain breadth counts the chains a protocol runs on, capped at ' + m.chain_cap + '. Category is a small tilt: ' + m.category_high + ' for token-native categories (Dexs, Lending, Derivatives, Yield, RWA and the rest), 1.00 for everything else. The early radar is every clean pre-token protocol the watchlist leaves out, at any TVL, and the live-token protocols are set aside with their market caps shown.' })
+      el('p', { class: 'sub', text: 'TVL and seven-day growth come from the snapshot. Age is the time since the protocol was first listed, the best record of how long it has run with no token; an unlisted age uses ' + m.unknown_age_days + ' days. Chain breadth counts the chains a protocol runs on, capped at ' + m.chain_cap + '. Category is the fitted tilt from the calibration table below, not a hand-picked number. The early radar is every clean pre-token protocol the watchlist leaves out, at any TVL, and the live-token protocols are set aside with their market caps shown.' }),
+      calBlock
+    );
+  }
+
+  function topByCategoryPanel() {
+    var byCat = {};
+    DATA.rows.forEach(function (r) {
+      var c = r.category || 'Other';
+      if (!byCat[c] || r.rank < byCat[c].rank) byCat[c] = r;
+    });
+    var leaders = Object.keys(byCat).map(function (c) { return byCat[c]; }).sort(function (a, b) { return a.rank - b.rank; }).slice(0, 10);
+    return el('section', { class: 'panel' },
+      el('h2', { text: 'Top 10 by category' }),
+      el('p', { class: 'sub', text: 'The strongest protocol in each category, best rank first. A category’s leader is the row a farmer in that category would look at first.' }),
+      el('div', { class: 'table-wrap' },
+        el('table', null,
+          el('caption', { class: 'sub', text: 'One leader per category, ordered by overall rank.' }),
+          el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Rank' }), el('th', { scope: 'col', text: 'Category' }), el('th', { scope: 'col', text: 'Protocol' }), el('th', { scope: 'col', text: 'TVL' }), el('th', { scope: 'col', text: 'Implied value' }), el('th', { scope: 'col', text: 'Stability' }))),
+          el('tbody', null, leaders.map(function (r) {
+            return el('tr', { tabindex: '0', onclick: function () { openDetail(r.slug); }, onkeydown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetail(r.slug); } } },
+              el('td', { class: 'num', text: String(r.rank) }),
+              el('td', { text: r.category || 'Other' }),
+              el('td', null, el('b', { text: r.name })),
+              el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
+              el('td', { class: 'num', text: fmtUsd(r.implied_value_usd) }),
+              el('td', { class: 'num', text: (r.stability_top10 === null || r.stability_top10 === undefined ? 'n/a' : r.stability_top10 + '/' + (DATA.stability_iterations || 50)) })
+            );
+          }))
+        )
+      )
     );
   }
 
@@ -401,6 +457,7 @@
     shell.appendChild(controls());
     shell.appendChild(state.tab === 'pre-token' ? boardTable() : liveTable());
     if (state.tab === 'pre-token') {
+      shell.appendChild(topByCategoryPanel());
       shell.appendChild(modelPanel());
       shell.appendChild(limitsPanel());
     }
