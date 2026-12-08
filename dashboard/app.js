@@ -2,7 +2,8 @@
 // renders the ranked board, a top-five spotlight, a filterable and sortable table, a per-protocol
 // detail view with the model's own inputs and the protocol's farm plan, and the live-token set
 // apart. No network: every byte it shows is in data.js.
-// radar-4: rewritten in full so the authoring session carries every line of the dashboard.
+// radar-5: the farm plan and the sort dispatch are table-driven now; the model
+// recompute is staged like lib/scoring.ts. Same rows, same strings, same order.
 (function () {
   'use strict';
 
@@ -33,14 +34,29 @@
   function chainList(p) {
     return p.chains && p.chains.length ? p.chains.join(', ') : 'an unnamed chain';
   }
-  // The model in one function: the page recomputes a row from the snapshot figures and checks the
-  // number board.json carries, so the page's code and the board's data are visibly the same arithmetic.
+  // The model as small stages, mirroring lib/scoring.ts: the page recomputes a row from the
+  // snapshot figures and checks the number board.json carries, so the page's code and the
+  // board's data are visibly the same arithmetic.
+  function clampedGrowth(row, model) {
+    var raw = row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d;
+    return Math.min(model.growth_cap, Math.max(model.growth_floor, raw));
+  }
+  function growthMultiplier(growth, model) {
+    return 1 + (growth / 100) * model.growth_weight;
+  }
+  function maturityMultiplier(age, model) {
+    var waited = age === null || age === undefined ? model.unknown_age_days : age;
+    return model.maturity_floor + (Math.min(Math.max(waited, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
+  }
+  function chainMultiplier(count, model) {
+    return 1 + model.chain_step * Math.min(count, model.chain_cap);
+  }
   function impliedOf(row, model) {
-    var growth = Math.min(model.growth_cap, Math.max(model.growth_floor, row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d));
-    var growthMult = 1 + (growth / 100) * model.growth_weight;
+    var growth = clampedGrowth(row, model);
+    var growthMult = growthMultiplier(growth, model);
     var age = row.age_days === null || row.age_days === undefined ? model.unknown_age_days : row.age_days;
-    var maturity = model.maturity_floor + (Math.min(Math.max(age, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
-    var chainMult = 1 + model.chain_step * Math.min(row.chain_count || 0, model.chain_cap);
+    var maturity = maturityMultiplier(age, model);
+    var chainMult = chainMultiplier(row.chain_count || 0, model);
     var categoryMult = row.category_multiplier || 1;
     return Math.max(1, Math.round(row.tvl_usd * model.base_multiple * growthMult * maturity * chainMult * categoryMult));
   }
@@ -81,20 +97,29 @@
     if (age < 365) return 45;
     return 30;
   }
+  // One rule per category family, in the order the old if-chain checked them: the first
+  // rule whose words match the category wins, and the fallback is a plain deposit.
+  var ACTION_RULES = [
+    { words: ['lend', 'cdp', 'collateral'], build: function (name, capital, chain) { return 'Supply $' + capital + ' of USDC to ' + name + ' on ' + chain + ' and keep the position open.'; } },
+    { words: ['dex', 'yield', 'leveraged farm'], build: function (name, capital, chain) { return 'Provide $' + capital + ' of liquidity to ' + name + "'s main pool on " + chain + ' and keep the position open.'; } },
+    { words: ['bridge'], build: function (name, capital, chain) { return 'Bridge $' + capital + ' of USDC to ' + chain + ' through ' + name + ' and use the bridged funds in its app.'; } },
+    { words: ['staking', 'restak'], build: function (name, capital, chain) { return "Stake $" + capital + " of the chain's staking asset through " + name + ' and keep the receipt.'; } },
+    { words: ['perpetual', 'derivative'], build: function (name, capital, chain) { return 'Deposit $' + capital + ' of USDC as margin on ' + name + ' and open one small hedge.'; } },
+    { words: ['prediction'], build: function (name, capital, chain) { return 'Fund $' + capital + ' and place one market position on ' + name + '.'; } },
+    { words: ['curator', 'allocator'], build: function (name, capital, chain) { return 'Deposit $' + capital + ' into a ' + name + ' vault on ' + chain + ' and keep the shares.'; } },
+    { words: ['stable'], build: function (name, capital, chain) { return 'Mint or deposit $' + capital + ' of the stable asset through ' + name + ' on ' + chain + '.'; } },
+    { words: ['rwa'], build: function (name, capital, chain) { return "Mint $" + capital + " of the protocol's yield asset on " + chain + ' and hold it.'; } },
+    { words: ['insurance'], build: function (name, capital, chain) { return 'Buy $' + capital + ' of cover from ' + name + ' on ' + chain + ' and keep the policy.'; } }
+  ];
   function actionFor(p, capital, chain) {
     var c = (p.category || '').toLowerCase();
-    var name = p.name;
-    if (c.indexOf('lend') >= 0 || c.indexOf('cdp') >= 0 || c.indexOf('collateral') >= 0) return 'Supply $' + capital + ' of USDC to ' + name + ' on ' + chain + ' and keep the position open.';
-    if (c.indexOf('dex') >= 0 || c.indexOf('yield') >= 0 || c.indexOf('leveraged farm') >= 0) return 'Provide $' + capital + ' of liquidity to ' + name + "'s main pool on " + chain + ' and keep the position open.';
-    if (c.indexOf('bridge') >= 0) return 'Bridge $' + capital + ' of USDC to ' + chain + ' through ' + name + ' and use the bridged funds in its app.';
-    if (c.indexOf('staking') >= 0 || c.indexOf('restak') >= 0) return "Stake $" + capital + " of the chain's staking asset through " + name + ' and keep the receipt.';
-    if (c.indexOf('perpetual') >= 0 || c.indexOf('derivative') >= 0) return 'Deposit $' + capital + ' of USDC as margin on ' + name + ' and open one small hedge.';
-    if (c.indexOf('prediction') >= 0) return 'Fund $' + capital + ' and place one market position on ' + name + '.';
-    if (c.indexOf('curator') >= 0 || c.indexOf('allocator') >= 0) return 'Deposit $' + capital + ' into a ' + name + ' vault on ' + chain + ' and keep the shares.';
-    if (c.indexOf('stable') >= 0) return 'Mint or deposit $' + capital + ' of the stable asset through ' + name + ' on ' + chain + '.';
-    if (c.indexOf('rwa') >= 0) return "Mint $" + capital + " of the protocol's yield asset on " + chain + ' and hold it.';
-    if (c.indexOf('insurance') >= 0) return 'Buy $' + capital + ' of cover from ' + name + ' on ' + chain + ' and keep the policy.';
-    return 'Deposit $' + capital + ' of USDC into ' + name + ' on ' + chain + ' and keep the position open.';
+    for (var i = 0; i < ACTION_RULES.length; i++) {
+      var rule = ACTION_RULES[i];
+      for (var j = 0; j < rule.words.length; j++) {
+        if (c.indexOf(rule.words[j]) >= 0) return rule.build(p.name, capital, chain);
+      }
+    }
+    return 'Deposit $' + capital + ' of USDC into ' + p.name + ' on ' + chain + ' and keep the position open.';
   }
   function stepText(step) {
     var s = step.text + ' Cost: ' + step.cost + '. Time: ' + step.time + '.';
@@ -102,18 +127,20 @@
     if (s.length < 20) s = s + " Hold the position and check the protocol's own page.";
     return s;
   }
+  // One builder per step, each reading the same context (chain, capital,
+  // hold, action): the plan's six steps in the order the board prints them.
+  var FARM_STEP_BUILDERS = [
+    function (ctx) { return { text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.', cost: 'under $3 of gas for the first transaction', time: '5 minutes' }; },
+    function (ctx) { return { text: ctx.action, cost: '$' + ctx.capital + ' of capital and about $' + (ctx.capital >= 150 ? 8 : 4) + ' of gas', time: '15 minutes to set up' }; },
+    function (ctx) { return { text: 'Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.', cost: 'about $2 of gas a week', time: '10 minutes a week' }; },
+    function (ctx) { return { text: 'Hold the position for at least ' + ctx.hold + ' days so the activity is counted in more than one snapshot.', cost: 'the $' + ctx.capital + ' stays in the position', time: ctx.hold + ' days' }; },
+    function (ctx) { return { text: "Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.", cost: 'no fee to check, and never pay to claim', time: '10 minutes' }; },
+    function (ctx) { return { text: 'Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.', cost: 'nothing but the log', time: '5 minutes' }; }
+  ];
   function farmSteps(p) {
-    var chain = chainOf(p);
-    var capital = capitalFor(p);
-    var hold = holdDaysFor(p.age_days);
-    return [
-      { text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.', cost: 'under $3 of gas for the first transaction', time: '5 minutes' },
-      { text: actionFor(p, capital, chain), cost: '$' + capital + ' of capital and about $' + (capital >= 150 ? 8 : 4) + ' of gas', time: '15 minutes to set up' },
-      { text: 'Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.', cost: 'about $2 of gas a week', time: '10 minutes a week' },
-      { text: 'Hold the position for at least ' + hold + ' days so the activity is counted in more than one snapshot.', cost: 'the $' + capital + ' stays in the position', time: hold + ' days' },
-      { text: "Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.", cost: 'no fee to check, and never pay to claim', time: '10 minutes' },
-      { text: 'Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.', cost: 'nothing but the log', time: '5 minutes' }
-    ].map(stepText);
+    var ctx = { chain: chainOf(p), capital: capitalFor(p), hold: holdDaysFor(p.age_days), action: '' };
+    ctx.action = actionFor(p, ctx.capital, ctx.chain);
+    return FARM_STEP_BUILDERS.map(function (build) { return build(ctx); }).map(stepText);
   }
 
   function readHash() {
@@ -149,17 +176,22 @@
       return hay.indexOf(q) >= 0;
     });
   }
+  // One value function per sort key, so adding a column is one line: the
+  // comparator, the direction flip and the slug tiebreak stay in one place.
+  var SORT_VALUES = {
+    name: function (r) { return r.name.toLowerCase(); },
+    tvl: function (r) { return r.tvl_usd; },
+    growth: function (r) { return r.change_7d === null ? -Infinity : r.change_7d; },
+    age: function (r) { return r.age_days === null ? Infinity : r.age_days; },
+    chains: function (r) { return r.chain_count; },
+    stability: function (r) { return r.stability_top10 || 0; },
+    implied: function (r) { return r.implied_value_usd; }
+  };
   function sortedRows(list) {
-    var key = state.sort;
+    var valueOf = SORT_VALUES[state.sort] || SORT_VALUES.implied;
     return list.slice().sort(function (a, b) {
-      var av, bv;
-      if (key === 'name') { av = a.name.toLowerCase(); bv = b.name.toLowerCase(); }
-      else if (key === 'tvl') { av = a.tvl_usd; bv = b.tvl_usd; }
-      else if (key === 'growth') { av = a.change_7d === null ? -Infinity : a.change_7d; bv = b.change_7d === null ? -Infinity : b.change_7d; }
-      else if (key === 'age') { av = a.age_days === null ? Infinity : a.age_days; bv = b.age_days === null ? Infinity : b.age_days; }
-      else if (key === 'chains') { av = a.chain_count; bv = b.chain_count; }
-      else if (key === 'stability') { av = a.stability_top10 || 0; bv = b.stability_top10 || 0; }
-      else { av = a.implied_value_usd; bv = b.implied_value_usd; }
+      var av = valueOf(a);
+      var bv = valueOf(b);
       if (av < bv) return -state.dir;
       if (av > bv) return state.dir;
       return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;

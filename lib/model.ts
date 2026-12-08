@@ -21,7 +21,14 @@
 // its value reaches, and the category tilt is small and stated: categories where a governance or
 // utility token is the norm score 1.10, everything else 1.00. No protocol name is ever
 // special-cased, and no figure comes from anywhere but the snapshot.
-// radar-4: rewritten in full so the authoring session carries every line of the model.
+// radar-5: the scoring pipeline moved to lib/scoring.ts as small pure stages;
+// this file keeps the snapshot's shape, the board assembly, the calibration
+// fit, the bootstrap and the gate — the orchestration around the score.
+
+import { median, mulberry32, scoreProtocol, spearman } from './scoring.ts';
+
+/** One protocol's age, re-exported: the pipeline owns the arithmetic now. */
+export { ageDays } from './scoring.ts';
 
 /** One protocol entry of the sealed snapshot: exactly its ten fields. */
 export interface SnapshotProtocol {
@@ -241,96 +248,69 @@ export class SnapshotError extends Error {
   }
 }
 
-const DAY_MS = 86_400_000;
+/** The scoring stages (age, growth, maturity, chains, category) live in lib/scoring.ts. */
 
-/** A finite number, else `fallback`. */
-function finite(value: unknown, fallback: number): number {
-  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
-}
+/** One protocol's score comes from lib/scoring.ts; the board below only assembles it. */
 
-/** Whole days from `listedAt` to `asOf`, clamped at zero; null when either date is absent or bad. */
-export function ageDays(asOf: string, listedAt: string | null): number | null {
-  if (listedAt === null) return null;
-  const a = Date.parse(`${asOf}T00:00:00Z`);
-  const b = Date.parse(`${listedAt}T00:00:00Z`);
-  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
-  return Math.max(0, Math.floor((a - b) / DAY_MS));
+/** The fit statistics (median, Spearman) live in lib/scoring.ts with the rest of the pipeline. */
+
+/**
+ * The live-token protocols the calibration fits to: token-native categories
+ * that already trade, with a real market cap above zero and a positive TVL.
+ */
+function calibrationSet(snapshot: Snapshot): SnapshotProtocol[] {
+  return snapshot.protocols.filter(
+    (p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.category !== null && HIGH_CATEGORIES.has(p.category),
+  );
 }
 
 /**
- * The category tilt: the fitted tilt for the protocol's category when a calibration
- * supplies one, 1.00 for a category with no live tokens to fit, and the radar-2 rule
- * (1.10 for token-native categories, 1.00 otherwise) when no calibration is given.
+ * One fitted tilt per category that has live tokens: the category's median
+ * realized multiple over the global median, clamped to [0.90, 1.25] so a
+ * thin category cannot run wild. Returns the tilt rows and the lookup map
+ * the scorer reads, both sorted by category.
  */
-export function categoryMultiplier(p: SnapshotProtocol, tilts?: Map<string, number>): number {
-  if (tilts !== undefined) {
-    const t = tilts.get(p.category ?? '');
-    return t === undefined ? 1 : t;
+function fitCategoryTilts(
+  set: SnapshotProtocol[],
+  global: number,
+): { tilts: CategoryTilt[]; tiltMap: Map<string, number> } {
+  const byCategory = new Map<string, number[]>();
+  for (const p of set) {
+    const multiples = byCategory.get(p.category!) ?? [];
+    multiples.push(p.mcap_usd! / p.tvl_usd);
+    byCategory.set(p.category!, multiples);
   }
-  return p.category !== null && HIGH_CATEGORIES.has(p.category) ? MODEL.category_high : 1;
+  const tilts: CategoryTilt[] = [...byCategory.entries()]
+    .map(([category, multiples]) => {
+      const own = median(multiples);
+      const tilt = Math.min(1.25, Math.max(0.9, own / global));
+      return { category, n: multiples.length, median_multiple: round4(own), tilt: round4(tilt) };
+    })
+    .sort((a, b) => (a.category < b.category ? -1 : a.category > b.category ? 1 : 0));
+  return { tilts, tiltMap: new Map(tilts.map((t) => [t.category, t.tilt])) };
 }
 
-/** The chain-breadth multiplier: 2% per chain, capped at 15 chains. */
-export function chainMultiplier(p: SnapshotProtocol, model: ModelConstants): number {
-  return 1 + model.chain_step * Math.min(p.chains.length, model.chain_cap);
-}
-
-/** The five multipliers and the implied value one protocol gets under `model`. */
-export function impliedValue(
-  protocol: SnapshotProtocol,
-  asOf: string,
-  model: ModelConstants,
-  tilts?: Map<string, number>,
-): { implied: number; growthPct: number; growthMult: number; maturityMult: number; chainMult: number; categoryMult: number; age: number | null } {
-  const age = ageDays(asOf, protocol.listed_at);
-  const rawGrowth = finite(protocol.change_7d, 0);
-  const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
-  const growthMult = 1 + (growthPct / 100) * model.growth_weight;
-  const ageForModel = age ?? model.unknown_age_days;
-  const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
-  const chainMult = chainMultiplier(protocol, model);
-  const categoryMult = categoryMultiplier(protocol, tilts);
-  const base = protocol.tvl_usd * model.base_multiple;
-  const implied = Math.max(1, Math.round(base * growthMult * maturityMult * chainMult * categoryMult));
-  return { implied, growthPct, growthMult, maturityMult, chainMult, categoryMult, age };
-}
-
-/** The median of a list of numbers (the middle value, sorted; the upper middle for even lengths). */
-function median(values: number[]): number {
-  const xs = [...values].sort((a, b) => a - b);
-  return xs[Math.floor(xs.length / 2)]!;
-}
-
-/** Spearman rank correlation between two lists (ties share the average rank). */
-function spearman(xs: number[], ys: number[]): number {
-  const rank = (a: number[]): number[] => {
-    const idx = a.map((v, i) => [v, i] as [number, number]).sort((u, v) => u[0] - v[0]);
-    const r = new Array<number>(a.length);
-    let i = 0;
-    while (i < idx.length) {
-      let j = i;
-      while (j + 1 < idx.length && idx[j + 1]![0] === idx[i]![0]) j++;
-      const avg = (i + j) / 2 + 1;
-      for (let k = i; k <= j; k++) r[idx[k]![1]!] = avg;
-      i = j + 1;
-    }
-    return r;
+/**
+ * How well the model fits the live set, before and after calibration: the
+ * Spearman rank correlation of implied value against real market cap, and
+ * the median absolute error, each measured on the same live tokens.
+ */
+function measureFit(
+  set: SnapshotProtocol[],
+  snapshot: Snapshot,
+  fittedModel: ModelConstants,
+  tiltMap: Map<string, number>,
+): { spearmanBefore: number; spearmanAfter: number; errorBefore: number; errorAfter: number } {
+  const mcaps = set.map((p) => p.mcap_usd!);
+  const before = set.map((p) => scoreProtocol(p, snapshot.as_of, MODEL, undefined, HIGH_CATEGORIES, MODEL.category_high).implied);
+  const after = set.map((p) => scoreProtocol(p, snapshot.as_of, fittedModel, tiltMap, HIGH_CATEGORIES, MODEL.category_high).implied);
+  const absError = (values: number[]): number => median(values.map((x, i) => Math.abs(x / mcaps[i]! - 1)));
+  return {
+    spearmanBefore: round4(spearman(before, mcaps)),
+    spearmanAfter: round4(spearman(after, mcaps)),
+    errorBefore: round4(absError(before)),
+    errorAfter: round4(absError(after)),
   };
-  const rx = rank(xs);
-  const ry = rank(ys);
-  const n = xs.length;
-  const mx = rx.reduce((a, b) => a + b, 0) / n;
-  const my = ry.reduce((a, b) => a + b, 0) / n;
-  let num = 0;
-  let dx = 0;
-  let dy = 0;
-  for (let i = 0; i < n; i++) {
-    num += (rx[i]! - mx) * (ry[i]! - my);
-    dx += (rx[i]! - mx) ** 2;
-    dy += (ry[i]! - my) ** 2;
-  }
-  if (dx === 0 || dy === 0) return 0;
-  return num / Math.sqrt(dx * dy);
 }
 
 /**
@@ -343,52 +323,45 @@ function spearman(xs: number[], ys: number[]): number {
  * of implied value against real market cap, before (radar-2) and after (radar-3).
  */
 export function calibrate(snapshot: Snapshot): { calibration: Calibration; tilts: Map<string, number> } {
-  const set = snapshot.protocols.filter(
-    (p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0 && p.category !== null && HIGH_CATEGORIES.has(p.category),
-  );
+  const set = calibrationSet(snapshot);
   const global = median(set.map((p) => p.mcap_usd! / p.tvl_usd));
-  const byCat = new Map<string, number[]>();
-  for (const p of set) {
-    const arr = byCat.get(p.category!) ?? [];
-    arr.push(p.mcap_usd! / p.tvl_usd);
-    byCat.set(p.category!, arr);
-  }
-  const tilts: CategoryTilt[] = [...byCat.entries()]
-    .map(([category, mults]) => {
-      const m = median(mults);
-      const tilt = Math.min(1.25, Math.max(0.9, m / global));
-      return { category, n: mults.length, median_multiple: round4(m), tilt: round4(tilt) };
-    })
-    .sort((a, b) => (a.category < b.category ? -1 : a.category > b.category ? 1 : 0));
-  const tiltMap = new Map(tilts.map((t) => [t.category, t.tilt]));
-  const mcaps = set.map((p) => p.mcap_usd!);
-  const before = set.map((p) => impliedValue(p, snapshot.as_of, MODEL).implied);
+  const { tilts, tiltMap } = fitCategoryTilts(set, global);
   const fittedModel: ModelConstants = { ...MODEL, base_multiple: global };
-  const after = set.map((p) => impliedValue(p, snapshot.as_of, fittedModel, tiltMap).implied);
-  const absErr = (xs: number[]): number => median(xs.map((x, i) => Math.abs(x / mcaps[i]! - 1)));
+  const fit = measureFit(set, snapshot, fittedModel, tiltMap);
   const calibration: Calibration = {
     n_live: set.length,
     median_multiple: round4(global),
     base_multiple: round4(global),
-    spearman_before: round4(spearman(before, mcaps)),
-    spearman_after: round4(spearman(after, mcaps)),
-    median_abs_error_before: round4(absErr(before)),
-    median_abs_error_after: round4(absErr(after)),
+    spearman_before: fit.spearmanBefore,
+    spearman_after: fit.spearmanAfter,
+    median_abs_error_before: fit.errorBefore,
+    median_abs_error_after: fit.errorAfter,
     tilts,
   };
   return { calibration, tilts: tiltMap };
 }
 
-/** A small seeded PRNG (mulberry32): the bootstrap is deterministic, same seed, same ranks. */
-function mulberry32(seed: number): () => number {
-  let a = seed >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
+/** The seeded PRNG the bootstrap draws from lives in lib/scoring.ts. */
+
+/**
+ * One bootstrap round: perturb every board protocol's TVL by ±10% from the
+ * seeded draw, score the perturbed universe, and return the top 10 slugs.
+ * The draws happen in universe order, one per protocol, so the sequence
+ * the seed produces is the same every run.
+ */
+function perturbedTop10(
+  universe: SnapshotProtocol[],
+  snapshot: Snapshot,
+  model: ModelConstants,
+  tilts: Map<string, number>,
+  rand: () => number,
+): string[] {
+  const scored = universe.map((p) => {
+    const perturbed: SnapshotProtocol = { ...p, tvl_usd: p.tvl_usd * (0.9 + 0.2 * rand()) };
+    return { slug: p.slug, implied: scoreProtocol(perturbed, snapshot.as_of, model, tilts, HIGH_CATEGORIES, MODEL.category_high).implied };
+  });
+  scored.sort((a, b) => b.implied - a.implied || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+  return scored.slice(0, 10).map((s) => s.slug);
 }
 
 /**
@@ -409,13 +382,8 @@ export function bootstrapStability(
   const rand = mulberry32(0x7e57);
   const universe = board.map((r) => bySlug.get(r.slug)!).filter((p) => p !== undefined);
   for (let it = 0; it < iterations; it++) {
-    const scored = universe.map((p) => {
-      const perturbed: SnapshotProtocol = { ...p, tvl_usd: p.tvl_usd * (0.9 + 0.2 * rand()) };
-      return { slug: p.slug, implied: impliedValue(perturbed, snapshot.as_of, model, tilts).implied };
-    });
-    scored.sort((a, b) => b.implied - a.implied || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
-    for (const s of scored.slice(0, 10)) {
-      if (top.has(s.slug)) counts.set(s.slug, counts.get(s.slug)! + 1);
+    for (const slug of perturbedTop10(universe, snapshot, model, tilts, rand)) {
+      if (top.has(slug)) counts.set(slug, counts.get(slug)! + 1);
     }
   }
   return counts;
@@ -554,7 +522,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL, ti
   }
 
   const scored = [...chosen.values()].map((p) => {
-    const v = impliedValue(p, snapshot.as_of, model, tilts);
+    const v = scoreProtocol(p, snapshot.as_of, model, tilts, HIGH_CATEGORIES, MODEL.category_high);
     return { p, v };
   });
   scored.sort((a, b) => b.v.implied - a.v.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
