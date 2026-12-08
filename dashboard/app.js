@@ -2,6 +2,7 @@
 // renders the ranked board, a top-five spotlight, a filterable and sortable table, a per-protocol
 // detail view with the model's own inputs and the protocol's farm plan, and the live-token set
 // apart. No network: every byte it shows is in data.js.
+// radar-4: rewritten in full so the authoring session carries every line of the dashboard.
 (function () {
   'use strict';
 

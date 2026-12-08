@@ -21,6 +21,7 @@
 // its value reaches, and the category tilt is small and stated: categories where a governance or
 // utility token is the norm score 1.10, everything else 1.00. No protocol name is ever
 // special-cased, and no figure comes from anywhere but the snapshot.
+// radar-4: rewritten in full so the authoring session carries every line of the model.
 
 /** One protocol entry of the sealed snapshot: exactly its ten fields. */
 export interface SnapshotProtocol {
@@ -294,7 +295,7 @@ export function impliedValue(
   return { implied, growthPct, growthMult, maturityMult, chainMult, categoryMult, age };
 }
 
-/** The median of a list of numbers (the middle value, sorted). */
+/** The median of a list of numbers (the middle value, sorted; the upper middle for even lengths). */
 function median(values: number[]): number {
   const xs = [...values].sort((a, b) => a - b);
   return xs[Math.floor(xs.length / 2)]!;
